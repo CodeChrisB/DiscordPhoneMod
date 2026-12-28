@@ -1,0 +1,7 @@
+dist/
+*.obj
+*.exp
+*.exe
+*.asi
+plugin/phone_discord.lib
+__pycache__/
