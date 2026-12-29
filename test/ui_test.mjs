@@ -28,6 +28,19 @@ try {
     check('desktop user agent', !/Mobile|Android/.test(await v.page('navigator.userAgent')));
     const press = async (k, ms) => { fs.writeFileSync(at('keys'), String(k)); await sleep(ms); fs.writeFileSync(at('keys'), ''); await sleep(300); };
     await tap(v.page, 'input[name=email]', 1, 120); await sleep(600); await press(65, 60); check('typing works', (await v.page('document.querySelector("input[name=email]").value')).toLowerCase() == 'a');
+    const board = () => JSON.parse(fs.readFileSync(at('host.log'), 'utf8').match(/phone_discord_kb (\{.*\})/g)?.at(-1).slice(17) ?? '{}');
+    check('real keyboard: ours is closed', !board().open);
+    await tap(v.page, 'input[name=email]', 1, 120); check('A on a field opens the keyboard', await until(() => board().open, 1500), board()); check('and sends the widths of its keys', board().rows?.split('|').length == 5, board().rows);
+    await v.page('(e=>{e.blur();setTimeout(()=>e.focus(),200)})(document.querySelector("input[name=email]"))'); await sleep(1200); check('field swapped by the site: stays open', board().open);
+    cmd('back'); await sleep(400); check('B closes it', !board().open);
+    const m = await v.page('(()=>{const r=document.querySelector("input[name=email]").getBoundingClientRect();return [r.x+40,r.y+r.height/2+120].map(Math.round)})()');
+    cmd(`down ${m[0]} ${m[1]}`); await sleep(100); cmd(`up ${m[0] + 20} ${m[1]}`); check('stick moved during the tap: opens too', await until(() => board().open, 1500));
+    cmd('back'); await sleep(400); await v.page('document.activeElement.blur()'); cmd('click 345 1190'); await sleep(2500); await v.page('document.querySelector("input[name=email]").focus()'); check('focus 2.5 s after the click: opens', await until(() => board().open, 1500));
+    cmd('back'); await sleep(400);
+    const hlog = () => fs.readFileSync(at('host.log'), 'utf8');
+    fs.writeFileSync(at('mouse'), '30 -12 -120'); check('mouse arrives', await until(() => hlog().includes('phone_discord_mouse {"x":30,"y":-12,"wheel":-120}'), 1500));
+    cmd(`click ${m[0]} ${m[1]} m`); await sleep(1200); check('mouse click on a field: focus, but no keyboard on the screen', !board().open && await v.page('document.activeElement.name') == 'email');
+    fs.writeFileSync(at('keys'), '0'); check('another window in front: does not listen', await until(() => hlog().trimEnd().includes('HOOK off'), 1500)); fs.writeFileSync(at('keys'), ''); await sleep(300);
     const was = await url();
     for (const u of ['https://example.com/', 'https://discord.com.example.com/', 'https://example.com/?https://discord.com', 'http://discord.com/', 'https://user@example.com/']) {
         await v.page(`void(location.href=${JSON.stringify(u)})`); await sleep(500); check('stays away from ' + u, await url() == was && /only inside/.test(await v.bar('u.textContent')), await url()); }

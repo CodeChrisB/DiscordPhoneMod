@@ -21,7 +21,11 @@
 #include <tuple>
 #include "WebView2.h"
 #include "camera.h"
+#include "record.h"
+#include <wincrypt.h>
 #include "key_repeat.h"
+#include "mouse.h"
+#include "phone_tile.h"
 
 extern "C" {
 typedef struct { const char* ptr; size_t len; } vise_sv;
@@ -35,7 +39,9 @@ typedef struct {
 typedef struct { uint32_t size; uint16_t abi_major, abi_minor; vise_sv name, version, author; } vise_plugin_info_v1;
 }
 
-static const int W = 690, H = 1206, BAR = 120, PH = H - BAR, KB = 420;
+static const int W = 690, H = 1206, BAR_H = 120, KB = 420;
+static int BAR = BAR_H, PH = H - BAR;
+static bool g_full;  // a photo or video was just taken: no bar (BAR = 0)
 static const double ZOOM = 1.75;  // 690 px / 1.75 = ~394 CSS px wide: sites serve their phone layout
 static const wchar_t* HOME = L"https://discord.com/app";
 
@@ -58,6 +64,7 @@ static bool g_menu_open, g_sub;  // g_sub: a sub page of the menu (permissions, 
 static ICoreWebView2* g_focus;  // where typing goes (change it with set_focus)
 static KeyRepeat g_rep;  // not for Y: holding it leaves the phone
 static std::wstring g_root, g_data;  // runner dir / phone_discord_data dir, both end with '\'
+static Mouse g_mouse;
 static bool g_on;  // phone app open
 static long long g_want = -1, g_last_seq = -1;
 static std::string g_sid;
@@ -105,18 +112,42 @@ const ans=y=>{if(pid&&Date.now()-since>700)P('perm\t'+pid+' '+y)};ok.onclick=()=
 // Camera roll: opens instead of the Windows file dialog when a website asks for a file.
 static const wchar_t* ROLL_HTML = LR"HTML(<!doctype html><meta name=viewport content="width=device-width"><body>
 <style>body{margin:0;font:16px system-ui;background:#1e1f22;color:#eee;padding:0 0 80px}h2{font-size:18px;margin:16px}p{color:#a3abb5;margin:16px;line-height:1.4}
-#g{display:grid;grid-template-columns:1fr 1fr 1fr;gap:3px}#g img{width:100%;aspect-ratio:1;object-fit:cover;display:block;background:#313338;box-sizing:border-box}#g img.on{border:5px solid #5865f2}
+#g{display:grid;grid-template-columns:1fr 1fr 1fr;gap:3px}#g img,#g video{filter:url(#lift);width:100%;aspect-ratio:1;object-fit:cover;display:block;background:#313338;box-sizing:border-box}#g div{position:relative;box-sizing:border-box}#g video{pointer-events:none}#g div:after{content:"\25B6";position:absolute;left:8px;bottom:6px;font-size:20px;text-shadow:0 0 4px #000}#g .on{border:5px solid #5865f2}
 #b{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;padding:12px 16px;background:#2b2d31}button{flex:1;height:46px;border:0;border-radius:10px;background:#383a40;color:#fff;font:16px system-ui}#ok{background:#5865f2}#ok:disabled{background:#313338;color:#a3abb5}</style>
-<h2>Camera roll</h2><div id=g></div><div id=b><button id=no>Cancel</button><button id=ok disabled>Add</button></div>
+<h2 style="position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;margin:0;padding:8px 16px;background:#101317">Camera roll<button id=cm style="flex:none;padding:0 18px;background:#4c8dff">Take photo</button></h2><svg width=0 height=0 style="display:block;position:absolute"><filter id=lift color-interpolation-filters=sRGB><feComponentTransfer><feFuncR type=gamma exponent=2 /><feFuncG type=gamma exponent=2 /><feFuncB type=gamma exponent=2 /></feComponentTransfer><feColorMatrix type=saturate values=1.2 /></filter></svg><div id=g></div><div id=b><button id=no>Cancel</button><button id=ok disabled>Add</button></div>
 <script>%GO%
 const D=%DATA%,on=new Set(),t0=Date.now();  // taps in the first 0.7 s were meant for the website
-if(!D.n.length)g.outerHTML='<p>No photos yet. Take some with the Camera app on the phone.</p>';
+if(!D.n.length)g.outerHTML='<p>No photos yet. Take one here, or with the Camera app on the phone.</p>';
 if(!D.multi)ok.style.display='none';
-D.n.forEach((n,i)=>{const e=new Image;e.loading='lazy';e.src='https://camera-roll.invalid/'+n;e.onclick=()=>{if(Date.now()-t0<700)return;if(!D.multi)return P('roll\t'+i);
+D.n.forEach((n,i)=>{const u='https://camera-roll.invalid/'+n;let e;if(/mp4$/.test(n)){e=document.createElement('div');const v=document.createElement('video');v.muted=true;v.preload='metadata';v.src=u+'#t=0.1';e.append(v)}else{e=new Image;e.loading='lazy';e.src=u}e.onclick=()=>{if(Date.now()-t0<700)return;if(!D.multi)return P('roll\t'+i);
  on.has(i)?on.delete(i):on.add(i);e.className=on.has(i)?'on':'';ok.disabled=!on.size;ok.textContent=on.size?'Add '+on.size:'Add'};g.append(e)});
-no.onclick=()=>P('menu');ok.onclick=()=>P('roll\t'+[...on].join(' '));
+cm.onclick=()=>{if(Date.now()-t0>700)P('eye\topen')};no.onclick=()=>P('menu');ok.onclick=()=>P('roll\t'+[...on].join(' '));
 </script>)HTML";
 
+// Camera: the script shows the viewfinder on the whole screen (event "phone_discord_eye"); this page has the photo afterwards.
+static const wchar_t* EYE_HTML = LR"HTML(<!doctype html><meta name=viewport content="width=device-width"><body>
+<style>body{margin:0;font:16px system-ui;background:#000;color:#eee;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+#v{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}canvas,video{max-width:100%;max-height:100%;display:block;filter:url(#lift)}#f{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s}p{color:#a3abb5}
+/* like the top bar, which is hidden here: colour, 120 px high, its buttons */
+#b{box-sizing:border-box;height:68.57px;display:flex;align-items:center;gap:8px;padding:0 12px;background:#2b2d31}button{border:0;border-radius:10px;background:#383a40;color:#fff;font:16px system-ui;height:42px;flex:1}#use{background:#5865f2}
+.still p,body:not(.still) canvas,body:not(.still) #b,.clip canvas,body:not(.clip) video{display:none}
+svg{display:none;width:30px;fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
+/* sideways: a strip on the right, tick on top, cross below */
+@media (orientation:landscape){body{flex-direction:row}#b{flex-direction:column-reverse;align-items:stretch;width:68.57px;height:auto;padding:8px}button{padding:0}button span{display:none}svg{display:inline-block;vertical-align:middle}}</style>
+<!-- The phone's screen in the game lifts dark tones (sent 0 / 28 / 76 / 255, seen about 50 / 102 / 138 / 162): colours look washed out. Only shown so, never saved. -->
+<svg width=0 height=0 style="display:block;position:absolute"><filter id=lift color-interpolation-filters=sRGB><feComponentTransfer><feFuncR type=gamma exponent=2 /><feFuncG type=gamma exponent=2 /><feFuncB type=gamma exponent=2 /></feComponentTransfer><feColorMatrix type=saturate values=1.2 /></filter></svg>
+<div id=v><canvas id=c></canvas><video id=m></video><p>Camera</p></div><div id=b><button id=re title=Retake><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg><span>Retake</span></button><button id=use title=Use><svg viewBox="0 0 24 24"><path d="M4 12.5l5.5 5.5L20 7"/></svg><span id=ut>Use photo</span></button></div><div id=f></div>
+<script>%GO%
+const W=chrome.webview,L=document.body.classList;let buf;
+W.addEventListener('sharedbufferreceived',e=>{buf=e.getBuffer()});
+const play=()=>{m.muted=false;m.play().catch(()=>{m.muted=true;m.play().catch(()=>{})})};m.onclick=()=>m.paused?play():m.pause();
+function clip(n){ut.textContent='Use video';L.add('still','clip');m.src='https://camera-roll.invalid/'+n;play()}
+W.addEventListener('message',e=>{const s=e.data&&e.data.eye;if(!s||!buf)return;ut.textContent='Use photo';[c.width,c.height]=s;c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(new Uint8Array(buf)),...s),0,0);L.add('still');
+f.style.transition='none';f.style.opacity=.8;setTimeout(()=>{f.style.transition='';f.style.opacity=0},60)});
+re.onclick=()=>{m.removeAttribute('src');m.load();L.remove('still','clip');P('eye\tagain')};
+use.onclick=()=>{use.disabled=true;if(L.contains('clip')){m.pause();P('eye\tclip')}else P('eye\tuse'+c.toDataURL('image/jpeg',.92).split(',')[1])};
+P('eye\tready');
+</script>)HTML";
 // On-screen keyboard for the controller, 690x420, over the lower end of the page. The letters are those of the player's
 // Windows keyboard (kb_show), so QWERTZ, AZERTY and Cyrillic players get their own. hit() = a press at x, y in CSS px.
 static const wchar_t* KB_HTML = LR"HTML(<!doctype html><meta name=viewport content="width=device-width"><body>
@@ -127,11 +158,11 @@ static const wchar_t* KB_HTML = LR"HTML(<!doctype html><meta name=viewport conte
 let R=['qwertyuiop','asdfghjkl','zxcvbnm'],C=10,sym=false,up=0;  // up: 1 = next letter, 2 = all
 const S=['@#$_&-+()/','*"\':;!?%=~','<>[]\\|^'],I=d=>'<svg viewBox="0 0 24 24"><path d="'+d+'"/></svg>';
 function set(r){R=r;C=Math.max(10,r[0].length,r[1].length,r[2].length+3);sym=false;up=0;draw()}
-function draw(){k.replaceChildren();const w=100/C,row=l=>{const e=document.createElement('div');e.className='r';for(const [t,a,n,c,h] of l){const b=document.createElement('b');b.style.width=w*n+'%';b.dataset.a=a;if(c)b.className=c;if(h)b.innerHTML=h;else b.textContent=t;e.append(b)}k.append(e)};
+function draw(){k.replaceChildren();const w=100/C,all=[],row=l=>{all.push(l.map(x=>x[2]).join());const e=document.createElement('div');e.className='r';for(const [t,a,n,c,h] of l){const b=document.createElement('b');b.style.width=w*n+'%';b.dataset.a=a;if(c)b.className=c;if(h)b.innerHTML=h;else b.textContent=t;e.append(b)}k.append(e)};
 const L=sym?S:up?R.map(x=>[...x].map(q=>q.toLocaleUpperCase().length==1?q.toLocaleUpperCase():q).join('')):R,ch=x=>[...x].map(q=>[q,'='+q,1]);
 row(ch('1234567890'));row(ch(L[0]));row(ch(L[1]));
 row([sym?['','',1.5,'f']:['','up',1.5,'f'+(up?' on':''),I(up>1?'M12 4l8 8h-5v4H9v-4H4zM9 20h6':'M12 4l8 8h-5v7H9v-7H4z')],...ch(L[2]),['','del',1.5,'f',I('M9 6h12v12H9l-6-6zM12 9.5l5 5M17 9.5l-5 5')]]);
-row([[sym?'abc':'#+=','sym',1.5,'f'],[',','=,',1],['space','= ',C-6.5,'f'],['.','=.',1],['','left',1,'f',I('M15 6l-6 6 6 6')],['','right',1,'f',I('M9 6l6 6-6 6')],['','enter',1,'go',I('M20 5v7H5M9 8l-4 4 4 4')]])}
+row([[sym?'abc':'#+=','sym',1.5,'f'],[',','=,',1],['space','= ',C-6.5,'f'],['.','=.',1],['','left',1,'f',I('M15 6l-6 6 6 6')],['','right',1,'f',I('M9 6l6 6-6 6')],['','enter',1,'go',I('M20 5v7H5M9 8l-4 4 4 4')]]);P('rows\t'+all.join('|'))}
 function hit(x,y,again){const a=document.elementFromPoint(x,y)?.closest('b')?.dataset.a;if(!a||again&&!/^=|^del|^left|^right/.test(a))return;
 if(a=='sym'){sym=!sym;draw()}else if(a=='up'){up=(up+1)%3;draw()}else{P('k\t'+a);if(up==1&&a[0]=='='){up=0;draw()}}}
 draw();</script>)HTML";
@@ -170,7 +201,7 @@ body::-webkit-scrollbar{width:4px}body::-webkit-scrollbar-thumb{background:#5a64
 <section id=hub><h2>Discord</h2><div id=mo class=grid></div></section>
 <section id=media hidden><h2>Camera</h2><div id=ca></div>
 <p class=help>While the phone's Camera app is open, Discord gets its picture instead.</p>
-<h2>Screen sharing</h2><div id=sh></div>
+<h2>Screen sharing</h2><div id=sh></div><h2>Videos you take</h2><div id=vd></div>
 <h2>Audio input</h2><div id=au></div>
 <p class=help>Used the next time Discord turns its camera or microphone on.</p></section>
 <section id=perms hidden><h2>Permissions</h2><div id=pe></div></section>
@@ -186,15 +217,15 @@ function page(id){for(const s of document.querySelectorAll('section'))s.hidden=s
 const X=fn=>{const e=el('div','x','',fn);e.innerHTML='<svg viewBox="0 0 16 16"><path d="M3 3l10 10M13 3L3 13"/></svg>';return e};
 function el(tag,cls,txt,fn){const e=document.createElement(tag);if(cls)e.className=cls;if(txt)e.textContent=txt;if(fn)e.onclick=fn;return e}
 function pick(box,list,cur,cmd){list.forEach(([v,txt])=>{const e=el('div','row'+(v==cur?' on':''),'',()=>{for(const x of box.children)x.className='row';e.className='row on';P(cmd+'\t'+v)});e.append(el('span','',txt));box.append(e)})}
-pick(ca,[['phone','Gameplay'],['off','Off (real webcams only)']],D.cam,'cam');
-pick(sh,[['game','Gameplay with sound'],['phone','Phone screen, no sound']],D.scr,'scr');
+pick(ca,[['phone','Gameplay (whole screen)'],['off','Off (real webcams only)']],D.cam,'cam');
+pick(sh,[['game','Gameplay with sound'],['phone','Phone screen, no sound']],D.scr,'scr');pick(vd,[['high','Best quality (about 0.4 MB per second)'],['small','Small files (about 0.2 MB per second)']],D.vid,'vid');
 pick(au,[['site','Discord decides'],...D.mics.map(m=>['mic:'+m[0],m[0]]),['game','Game audio'],['mix','Microphone + game audio']],D.aud,'aud');
 if(!D.perms.length)pe.append(el('small','','Discord has not asked yet'));
 D.perms.forEach(x=>{const e=el('div','row');const [k,o]=x[1].split(' '),w=el('div');w.append(el('span','',o.replace('https://','')),el('small','',({phonecam:'Gameplay camera',gameaudio:'Game audio',microphone:'Real microphone',webcam:'Real webcam'})[k]));
  e.append(w,el('small','',x[0]=='allow'?'Allowed':'Blocked'),X(()=>{e.remove();P('forget\t'+x[1])}));pe.append(e)});
 // (x) = round button, [x] = key
-const KEYS=[['Cursor','Stick(L)','[&larr;][&uarr;][&darr;][&rarr;]'],['Click','(A)','[Enter]'],['Select text','Hold(A)Stick(L)',''],['Scroll','Stick(R)','[PgUp][PgDn]'],['Zoom','[LB][RB]','[Ctrl][+][-]'],
-['Back','(B)','[Backspace]'],['Menu','(Y)','[Home]'],['Reload','','[F5]'],['Screen keyboard','(X)',''],['Leave text field','','[&uarr;][&darr;]'],['Close Discord','Hold(B)','[End]'],['Leave, keep running','Hold(Y)','Hold[Y]']]
+const KEYS=[['Cursor','Stick(L)','Mouse [&larr;][&uarr;][&darr;][&rarr;]'],['Click','(A)','Left click [Enter]'],['Select text','Hold(A)Stick(L)','Hold left and move'],['Scroll','Stick(R)','Wheel [PgUp][PgDn]'],['Zoom','[LB][RB]','[Ctrl][+][-]'],
+['Back','(B)','Right click [Backspace]'],['Menu','(Y)','[Home]'],['Reload','','[F5]'],['Screen keyboard','(X)',''],['Leave text field','','[&uarr;][&darr;]'],['Close Discord','Hold(B)','[End]'],['Leave, keep running','Hold(Y)','Hold[Y]']]
 ;
 // Only the controls of the device in use (pad = 1 controller, 0 keyboard); the plugin calls this again when it changes.
 function scheme(pad){ct.replaceChildren();for(const k of KEYS){const x=k[pad?1:2];if(!x)continue;const e=el('span');e.innerHTML=x.replace(/\[(.+?)\]/g,'<kbd>$1</kbd>').replace(/\((.+?)\)/g,'<kbd class=o>$1</kbd>');ct.append(el('div','',k[0]),e)}}
@@ -266,7 +297,7 @@ W.addEventListener('message',e=>{const d=e.data;if(!d||!d.gta)return;
  if(d.gta=='r'){const f=wait.get(d.id);wait.delete(d.id);if(f)f(d)}
  else if(d.gta=='s'){  // phone screen: a new JPEG of the page or the bar, or (i<0) twice a second "still the same" / "closed"
   const j=d.i<0||!buf?null:new Blob([new Uint8Array(buf,3*PIC+100*SND+d.i*SHOT,d.n).slice()],{type:'image/jpeg'});
-  chain=chain.then(async()=>{if(j){const b=await createImageBitmap(j);paint(c=>c.drawImage(b,0,d.bar?0:SBAR));b.close()}else if(!d.on)paint(c=>text(c,'Phone screen is off','Open the Discord or Camera app'));show()}).catch(()=>{})}
+  chain=chain.then(async()=>{if(j){const b=await createImageBitmap(j);paint(c=>c.drawImage(b,0,d.bar||b.height==SH?0:SBAR));b.close()}else if(!d.on)paint(c=>text(c,'Phone screen is off','Open the Discord or Camera app'));show()}).catch(()=>{})}
  else if(d.gta=='v'&&d.s&&buf){const f=new VF(new Uint8Array(buf,d.i*PIC,PIC),{format:'BGRX',codedWidth:CW,codedHeight:CH,timestamp:now()});
   paint(c=>{c.fillStyle='#000';c.fillRect(0,0,SW,SH);c.drawImage(f,(CW-CH)/2,0,CH,CH,0,(SH-SW)/2,SW,SW)});show();if(d.c)put('cam',()=>f.clone());f.close()}
  else if(d.gta=='v')put('cam',()=>d.i<0||!buf?new VF(closed(),{timestamp:now()}):new VF(new Uint8Array(buf,d.i*PIC,PIC),{format:'BGRX',codedWidth:CW,codedHeight:CH,timestamp:now()}));
@@ -443,6 +474,8 @@ static void js(ICoreWebView2* v, const std::wstring& code) { if (v) v->ExecuteSc
 static std::wstring live_text();
 static struct { Tab* t; ICoreWebView2ScriptDialogOpeningEventArgs* a; ICoreWebView2Deferral* d; } g_dialog;  // the website's open alert / confirm / prompt; t = null: none
 static bool g_picking;     // the camera roll is open instead of the menu
+static bool g_eye;         // ... or the camera (EYE_HTML)
+static bool g_aim;         // ... which is looking for a picture: viewfinder, walking and looking around
 struct Strip {  // a small picture that seldom changes: address bar, on-screen keyboard
     const wchar_t* kind; long long want = -1, written = -1;
     int gen = 1, done = 0;             // gen bumps whenever it should be captured again; done = the last captured one (0 = send a fresh picture)
@@ -469,12 +502,18 @@ static void set_arrows(int bits, bool force = false) {
 }
 // The on-screen keyboard. Luau draws its picture and moves the page up by g_kb_pan px, so that the text field stays visible.
 static bool g_kb_open, g_kb_manual;   // manual: opened with X, stays without a known text field (fields in frames of other sites)
-static int g_kb_pan, g_kb_cols = 10;
+static int g_kb_pan, g_kb_cols = 10, g_kb_miss;
+static std::string g_kb_rows;         // widths of the keys, "1,1,1|1.5,1": Luau marks the chosen key
+static const int KB_WAIT = 4000;      // ms after a click: slow sites, or a new page that focuses its search field
 static ULONGLONG g_kb_may;            // a click may open it until then: some sites give the focus late
 static HKL g_kb_layout;               // the letters on it
+static void kb_emit() {
+    emit("phone_discord_kb", (std::string("{\"open\":") + (g_kb_open ? "true" : "false") + ",\"pan\":" + std::to_string(g_kb_pan) + ",\"cols\":" + std::to_string(g_kb_cols) + ",\"rows\":\"" + g_kb_rows + "\"}").c_str());
+}
 static void kb_show(bool open, int pan, bool force = false) {
     if (open && !g_kb) return;
-    if (!open) { g_kb_manual = false; g_kb_may = 0; }
+    g_kb_may = 0; g_kb_miss = 0;
+    if (!open) g_kb_manual = false;
     HKL now = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
     if (open && !g_kb_open && now != g_kb_layout) {
         g_kb_layout = now;
@@ -491,8 +530,7 @@ static void kb_show(bool open, int pan, bool force = false) {
     if (open == g_kb_open && pan == g_kb_pan && !force) return;
     if (open && !g_kb_open) { js(g_kb, L"sym=false;up=0;draw()"); g_kbpic.changed(); }
     g_kb_open = open; g_kb_pan = open ? pan : 0;
-    char j[80]; sprintf_s(j, "{\"open\":%s,\"pan\":%d,\"cols\":%d}", open ? "true" : "false", g_kb_pan, g_kb_cols);
-    emit("phone_discord_kb", j);
+    kb_emit();
 }
 static void end_typing() { g_rep.stop(); g_arrows_check = 0; set_arrows(0); }
 static void set_focus(ICoreWebView2* v) {
@@ -502,7 +540,7 @@ static void set_focus(ICoreWebView2* v) {
 }
 static void bar_update() {
     Tab* t = active_tab();
-    js(g_bar, L"upd({title:" + js_str(g_menu_open ? (g_dialog.t ? L"Message" : g_picking ? L"Camera roll" : L"Menu") : t ? title(t->v) : L"") +
+    js(g_bar, L"upd({title:" + js_str(g_menu_open ? (g_dialog.t ? L"Message" : g_eye ? L"Camera" : g_picking ? L"Camera roll" : L"Menu") : t ? title(t->v) : L"") +
         L",load:" + (t && t->loading ? L"1" : L"0") + L",live:'" + live_text() + L"'})");
     bar_changed();
 }
@@ -520,8 +558,13 @@ static void wake() {
     t->asleep = false;
     t->v->Navigate(HOME);
 }
+static void fresh_pictures();
 static void show_views() {
     wake();
+    if (bool f = g_menu_open && g_eye; f != g_full) {
+        g_full = f; BAR = f ? 0 : BAR_H; PH = H - BAR;
+        fresh_pictures();
+    }
     for (int i = 0; i < (int)g_tabs.size(); i++) place(g_tabs[i]->c, !g_menu_open && i == g_active);
     if (g_menuc) place(g_menuc, g_menu_open);
 }
@@ -562,7 +605,7 @@ static void menu_render() {
     };
     std::vector<Entry> mics;
     for (auto& m : mic_names()) mics.push_back({L"", m});
-    std::wstring data = L"{pad:" + std::to_wstring(g_pad) + L",cam:" + js_str(setting(L"cam", L"phone")) + L",scr:" + js_str(setting(L"scr", L"game")) + L",aud:" + js_str(setting(L"aud", L"site")) +
+    std::wstring data = L"{pad:" + std::to_wstring(g_pad) + L",cam:" + js_str(setting(L"cam", L"phone")) + L",vid:" + js_str(setting(L"vid", L"high")) + L",scr:" + js_str(setting(L"scr", L"game")) + L",aud:" + js_str(setting(L"aud", L"site")) +
                         L",mics:" + pairs(mics, 12) + L",perms:" + pairs(g_perm, 60) + L"}";
     std::wstring html = repl(repl(MENU_HTML, L"%GO%", GO_JS), L"%DATA%", data);
     g_menu->NavigateToString(html.c_str());
@@ -610,6 +653,7 @@ static void load_roll() {
             all.push_back({(ULONGLONG)p.ftLastWriteTime.dwHighDateTime << 32 | p.ftLastWriteTime.dwLowDateTime, n});
         });
     });
+    each(dir + L"CAM_*", [&](const WIN32_FIND_DATAW& p) { all.push_back({(ULONGLONG)p.ftLastWriteTime.dwHighDateTime << 32 | p.ftLastWriteTime.dwLowDateTime, p.cFileName}); });  // taken here (eye_save, rec_done)
     std::sort(all.begin(), all.end(), [](const P& a, const P& b) { return a.t > b.t; });
     g_roll.clear();
     for (auto& p : all) g_roll.push_back(p.name);
@@ -618,11 +662,15 @@ static void load_roll() {
     });
 }
 
+static bool roll_host() {
+    winrt::com_ptr<ICoreWebView2_3> v3;
+    if (!g_menu || FAILED(g_menu->QueryInterface(IID_PPV_ARGS(v3.put())))) return false;
+    CreateDirectoryW((g_data + L"camera_roll").c_str(), nullptr);
+    return SUCCEEDED(v3->SetVirtualHostNameToFolderMapping(L"camera-roll.invalid", (g_data + L"camera_roll").c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS));  // this view only
+}
 static void roll_render() {
     load_roll();
-    winrt::com_ptr<ICoreWebView2_3> v3;
-    if (!g_menu || FAILED(g_menu->QueryInterface(IID_PPV_ARGS(v3.put())))) return;
-    v3->SetVirtualHostNameToFolderMapping(L"camera-roll.invalid", (g_data + L"camera_roll").c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS);  // this view only
+    if (!roll_host()) return;
     std::wstring d = std::wstring(L"{multi:") + (g_pick.multi ? L"1" : L"0") + L",n:[";
     for (size_t i = 0; i < g_roll.size() && i < 300; i++) d += (i ? L"," : L"") + js_str(g_roll[i]);
     g_menu->NavigateToString(repl(repl(ROLL_HTML, L"%GO%", GO_JS), L"%DATA%", d + L"]}").c_str());
@@ -658,7 +706,11 @@ static void page_dialog(Tab* t, ICoreWebView2ScriptDialogOpeningEventArgs* a) {
     bar_update();
 }
 
+static void eye_update();
+// Luau blocks looking around while the app is open, but not while the player aims with the camera.
+static void send_look() { emit("phone_discord_look", g_aim ? "{\"on\":false}" : "{\"on\":true}"); }
 static void set_menu(bool open) {
+    if (g_eye) { g_eye = false; eye_update(); }
     dialog_answer(false, L"");  // anything else than an answer = Cancel
     kb_show(false, 0);
     g_menu_open = open;
@@ -754,10 +806,10 @@ static bool cam_on() { return setting(L"cam", L"phone") != L"off"; }
 // Starts and stops the capture threads: they only run while a website uses them.
 static void sources() {
     bool web = any_live(&Live::cam) && cam_on(), cam = web || (any_live(&Live::screen) && g_cellcam);
-    bool square = g_cellcam;  // the whole game picture; with the Camera app open only that
-    if (g_camera.w.running() && (!cam || g_camera.square != square)) g_camera.stop();
+    int part = g_cellcam ? CAM_SQUARE : CAM_ALL;  // with the Camera app open only that
+    if (g_camera.w.running() && (!cam || g_camera.part != part)) g_camera.stop();
     if (cam && !g_camera.w.running()) {
-        if (HWND w = game_window(g_win)) g_camera.start(w, square, GetCurrentThreadId(), logs); else logs("phone_discord: game window not found");
+        if (HWND w = game_window(g_win)) g_camera.start(w, part, GetCurrentThreadId(), logs); else logs("phone_discord: game window not found");
     }
     if (!web) g_last_pic = 0;  // "camera is closed" card at once
     bool game = any_live(&Live::game);
@@ -803,6 +855,86 @@ static void send_sound() {
         }
 }
 
+// The camera of the phone: while g_aim the script shows the viewfinder and lets the player walk and look; "shot <wide>" then takes one
+// picture of the game's window (cut to the viewfinder's hole) and hands it to EYE_HTML (RGBA in a shared buffer).
+static Look g_filter;  // the filter, on the screen
+static Camera g_eyecam; static ICoreWebView2SharedBuffer* g_eyeb; static BYTE* g_eyep;
+static void send_eye() {
+    RECT r{0, 0, 16, 9}; if (HWND w = g_aim ? game_window(g_win) : nullptr) GetClientRect(w, &r);
+    emit("phone_discord_eye", ("{\"on\":" + std::string(g_aim ? "true" : "false") + ",\"ratio\":" + std::to_string(r.bottom > 0 ? (double)r.right / r.bottom : 16 / 9.) + "}").c_str());
+}
+// Video: "rec <wide>" starts, "rec -1" ends; written to rec.mp4, which becomes CAM_*.mp4 in the camera roll when it is complete.
+static Recorder g_rec; static std::wstring g_clip, g_drop;  // the video on the page; one that was taken again: deleted as soon as the page lets go of it
+static void send_rec(bool on) { emit("phone_discord_rec", on ? "{\"on\":true}" : "{\"on\":false}"); }
+static std::wstring cam_name(const wchar_t* ext) {
+    SYSTEMTIME t; wchar_t n[60]; GetLocalTime(&t);
+    swprintf(n, 60, L"CAM_%04d%02d%02d_%02d%02d%02d_%03d.%s", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, ext);
+    return n;
+}
+static void aim(bool on) { g_aim = on; Mouse::scale = on ? 200 : 100; if (!on) g_filter.stop(); send_eye(); send_look(); }
+static std::wstring rec_keep() {  // the finished video goes into the camera roll; "" = there is none
+    if (!g_rec.ok) return L"";
+    std::wstring n = cam_name(L"mp4");
+    return MoveFileW(g_rec.path.c_str(), (g_data + L"camera_roll\\" + n).c_str()) ? n : L"";
+}
+static void eye_update() {
+    if (!g_eye || !g_on) { g_eyecam.stop(); if (g_rec.w.running()) { g_rec.stop(); rec_keep(); } }
+    if (!g_eye && g_aim) aim(false);
+    if (!g_eye && g_eyeb) { g_eyeb->Close(); g_eyeb->Release(); g_eyeb = nullptr; g_eyep = nullptr; }
+}
+static void eye_open() {
+    if (!g_menu || !g_pick.v) return;
+    g_eye = true; g_clip.clear(); roll_host();
+    g_menu->NavigateToString(repl(EYE_HTML, L"%GO%", GO_JS).c_str());
+    show_views(); bar_update();
+}
+static void eye_ready() {
+    winrt::com_ptr<ICoreWebView2Environment12> env; winrt::com_ptr<ICoreWebView2_17> v;
+    if (!g_eye || g_eyeb || FAILED(g_env->QueryInterface(IID_PPV_ARGS(env.put()))) || FAILED(g_menu->QueryInterface(IID_PPV_ARGS(v.put()))) || FAILED(env->CreateSharedBuffer(CAM_BYTES, &g_eyeb))) return;
+    if (FAILED(g_eyeb->get_Buffer(&g_eyep)) || FAILED(v->PostSharedBufferToScript(g_eyeb, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, nullptr))) { logs("phone_discord: camera page got no buffer"); g_eyep = nullptr; }
+    aim(true);
+}
+static void eye_shot(bool wide) {
+    if (!g_aim || g_eyecam.w.running() || g_rec.w.running()) return;
+    if (HWND w = game_window(g_win)) g_eyecam.start(w, wide ? CAM_WIDE : CAM_TALL, GetCurrentThreadId(), logs); else logs("phone_discord: game window not found");
+}
+static void eye_rec(int wide) {
+    if (wide < 0) return g_rec.end();
+    if (!g_aim || g_eyecam.w.running() || g_rec.w.running()) return;
+    UINT32 pid = 0; g_menu->get_BrowserProcessId(&pid);  // its sound is left out
+    if (HWND w = game_window(g_win)) g_rec.start(w, wide ? CAM_WIDE : CAM_TALL, setting(L"vid", L"high") == L"small" ? 60 : 80, pid, g_data + L"camera_roll\\rec.mp4", GetCurrentThreadId(), logs); else logs("phone_discord: game window not found");
+}
+static void rec_done() {
+    if (!g_rec.w.running()) return;  // already ended by eye_update
+    g_rec.stop();
+    g_clip = rec_keep();
+    if (g_clip.empty()) return send_rec(false);  // the viewfinder stays
+    g_menu->CallDevToolsProtocolMethod(L"Runtime.evaluate", (L"{\"userGesture\":true,\"expression\":" + json_q(L"clip('" + g_clip + L"')") + L"}").c_str(), nullptr);  // as if touched: may play with sound
+    aim(false);
+}
+static void eye_picture() {
+    if (!g_eyecam.w.running() || !g_eyep) return;
+    {
+        std::lock_guard lk(g_eyecam.mx);
+        if (!g_eyecam.fresh) return;
+        auto in = (const UINT32*)g_eyecam.pic.data(); auto out = (UINT32*)g_eyep;
+        for (int i = 0; i < CAM_W * CAM_H; i++) out[i] = 0xFF000000 | (in[i] & 0xFF00) | (in[i] & 0xFF) << 16 | (in[i] >> 16 & 0xFF);  // BGRX -> RGBA
+    }
+    g_eyecam.stop();
+    g_menu->PostWebMessageAsJson(g_eyecam.part == CAM_WIDE ? L"{\"eye\":[1280,720]}" : L"{\"eye\":[720,1280]}");
+    aim(false);
+}
+static std::wstring eye_save(const std::wstring& b64) {  // JPEG from the camera page -> camera roll; "" = failed
+    std::string a = w_to_utf8(b64), j(a.size(), '\0'); DWORD n = (DWORD)j.size(), put = 0;
+    if (!CryptStringToBinaryA(a.data(), (DWORD)a.size(), CRYPT_STRING_BASE64, (BYTE*)j.data(), &n, nullptr, nullptr) || n < 100 || memcmp(j.data(), "\xff\xd8", 2)) return L"";
+    std::wstring dir = g_data + L"camera_roll\\", path = dir + cam_name(L"jpg");
+    CreateDirectoryW(dir.c_str(), nullptr);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    BOOL ok = WriteFile(f, j.data(), n, &put, nullptr); CloseHandle(f);
+    return ok && put == n ? path : L"";
+}
+
 static void media_tick() {  // every timer tick (10 ms)
     ULONGLONG t = GetTickCount64();
     if (t - g_last_pic > 500 && any_live(&Live::cam)) {  // no picture: switched off, game minimized
@@ -817,6 +949,7 @@ static void media_tick() {  // every timer tick (10 ms)
     static ULONGLONG next; static bool was;
     if (t < next) return;
     next = t + 1000;
+    if (!g_drop.empty() && (DeleteFileW(g_drop.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND)) g_drop.clear();
     UINT32 pid = 0; bool granted = false;
     for (Tab* x : g_tabs) if (x->mic || allowed(L"microphone", origin_of(source(x->v)))) { granted = true; x->v->get_BrowserProcessId(&pid); }
     g_mic_live = granted && mic_in_use(pid);
@@ -1060,13 +1193,19 @@ static bool is_discord(const std::wstring& u) {
 static void refuse() { js(g_bar, L"note('Links open only inside Discord')"); bar_changed(); }
 
 static int tab_index(ICoreWebView2* v);
+static void give_files(const std::wstring& files) {  // JSON strings: the answer to the website's file question
+    if (g_pick.v && tab_index(g_pick.v) >= 0 && !files.empty())
+        g_pick.v->CallDevToolsProtocolMethod(L"DOM.setFileInputFiles", (L"{\"files\":[" + files + L"],\"backendNodeId\":" + std::to_wstring(g_pick.node) + L"}").c_str(),
+            new Cb<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>([](HRESULT hr, LPCWSTR) -> HRESULT { if (FAILED(hr)) logs("phone_discord: photo not accepted by the page"); return S_OK; }));
+    set_menu(false);
+}
 static void screen_key(const std::wstring& a);
 static void on_ui_msg(const std::wstring& m) {  // from the bar and the menu page only (never from websites)
     size_t tab = m.find(L'\t');
     std::wstring cmd = m.substr(0, tab), arg = tab == std::wstring::npos ? L"" : m.substr(tab + 1);
     Tab* t = active_tab();
     if (cmd == L"back") {
-        if (g_dialog.t) set_menu(false); else if (g_menu_open && g_sub) js(g_menu, L"page('hub')"); else if (g_menu_open) set_menu(false); else if (t) t->v->GoBack();
+        if (g_dialog.t) set_menu(false); else if (g_menu_open && g_sub) js(g_menu, L"page('hub')"); else if (g_menu_open) set_menu(g_eye); else if (t) t->v->GoBack();  // the camera goes back to the roll
     } else if (cmd == L"dlg" && !arg.empty()) {  // "1<text>" OK, "0" Cancel, "q" Cancel and no more of them
         if (arg[0] == L'q' && g_dialog.t) g_dialog.t->quiet = true;
         if (arg[0] == L'1') dialog_answer(true, arg.substr(1));
@@ -1075,6 +1214,9 @@ static void on_ui_msg(const std::wstring& m) {  // from the bar and the menu pag
         g_sub = g_menu_open && !arg.empty();
     } else if (cmd == L"menu") {
         set_menu(!g_menu_open);
+    } else if (cmd == L"rows") {
+        g_kb_rows = w_to_utf8(arg);
+        if (g_kb_open) kb_emit();
     } else if (cmd == L"k") {
         screen_key(arg);
     } else if (cmd == L"redraw") {
@@ -1082,7 +1224,7 @@ static void on_ui_msg(const std::wstring& m) {  // from the bar and the menu pag
     } else if ((cmd == L"start" || cmd == L"reload") && t) {
         if (cmd == L"start") t->v->Navigate(HOME); else t->v->Reload();
         set_menu(false);
-    } else if (cmd == L"cam" || cmd == L"aud" || cmd == L"scr") {
+    } else if (cmd == L"cam" || cmd == L"aud" || cmd == L"scr" || cmd == L"vid") {
         int i = find_entry(g_media, cmd);
         if (i < 0) g_media.push_back({cmd, arg}); else g_media[i].t = arg;
         save_list(L"media.tsv", g_media);
@@ -1100,10 +1242,11 @@ static void on_ui_msg(const std::wstring& m) {  // from the bar and the menu pag
             if (e == p) break;
             if (i < g_roll.size()) files += (files.empty() ? L"" : L",") + json_q(g_data + L"camera_roll\\" + g_roll[i]);
         }
-        if (g_pick.v && tab_index(g_pick.v) >= 0 && !files.empty())
-            g_pick.v->CallDevToolsProtocolMethod(L"DOM.setFileInputFiles", (L"{\"files\":[" + files + L"],\"backendNodeId\":" + std::to_wstring(g_pick.node) + L"}").c_str(),
-                new Cb<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>([](HRESULT hr, LPCWSTR) -> HRESULT { if (FAILED(hr)) logs("phone_discord: photo not accepted by the page"); return S_OK; }));
-        set_menu(false);
+        give_files(files);
+    } else if (cmd == L"eye") {
+        if (arg == L"open") eye_open(); else if (arg == L"ready") eye_ready(); else if (arg == L"again" && g_eye) { if (!g_clip.empty()) g_drop = g_data + L"camera_roll\\" + g_clip; g_clip.clear(); aim(true); }
+        else if (arg == L"clip" && g_eye && !g_clip.empty()) { std::wstring c = g_clip; g_clip.clear(); give_files(json_q(g_data + L"camera_roll\\" + c)); }
+        else if (g_eye && arg.rfind(L"use", 0) == 0) { std::wstring p = eye_save(arg.substr(3)); if (p.empty()) { logs("phone_discord: photo could not be saved"); set_menu(true); } else give_files(json_q(p)); }
     }
 }
 
@@ -1164,8 +1307,16 @@ static void create_tab() {  // the only one
                         LPWSTR s = nullptr; a->get_ParameterObjectAsJson(&s);
                         std::wstring j = take(s); size_t n = j.find(L"\"backendNodeId\":");
                         if (n == j.npos || g_menu_open || active_tab() != t) return S_OK;
-                        g_pick = {t->v, _wtoi(j.c_str() + n + 16), j.find(L"selectMultiple") != j.npos};
-                        set_menu(true);
+                        int node = _wtoi(j.c_str() + n + 16); bool multi = j.find(L"selectMultiple") != j.npos;
+                        // <input capture>: the website wants the camera itself, not the roll
+                        t->v->CallDevToolsProtocolMethod(L"DOM.describeNode", (L"{\"backendNodeId\":" + std::to_wstring(node) + L"}").c_str(),
+                            new Cb<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>([t, node, multi](HRESULT hr, LPCWSTR r) -> HRESULT {
+                                if (g_menu_open || active_tab() != t) return S_OK;
+                                g_pick = {t->v, node, multi};
+                                set_menu(true);
+                                if (SUCCEEDED(hr) && r && wcsstr(r, L"\"capture\"")) eye_open();
+                                return S_OK;
+                            }));
                         return S_OK;
                     }), &tok);
             for (auto [m, p] : {std::pair{L"Page.enable", L"{}"}, {L"Page.setInterceptFileChooserDialog", L"{\"enabled\":true}"}})
@@ -1194,7 +1345,15 @@ static void create_ui(const wchar_t* html_or_null, RECT r, ICoreWebView2Controll
 //////////////////////////////////////////////////////////// frames
 
 static std::wstring pic_path(const wchar_t* kind, long long n, const wchar_t* ext) {
-    return g_root + L"scripts\\phone_discord\\" + kind + L"_" + std::to_wstring(n) + ext;
+    return g_root + L"scripts\\phone_discord\\" + kind + (g_full ? L"_f" : L"_") + std::to_wstring(n) + ext;
+}
+
+// Right after the bar went or came back a view can still answer with a picture of its old shape.
+static bool right_shape(std::string_view j, int h) {
+    auto u = [&](size_t i) { return (BYTE)j[i] << 8 | (BYTE)j[i + 1]; };
+    for (size_t i = 2; i + 9 < j.size() && (BYTE)j[i] == 0xFF; i += 2 + u(i + 2))
+        if (BYTE m = j[i + 1]; m >= 0xC0 && m <= 0xC2) return u(i + 7) == W && u(i + 5) == h;
+    return false;
 }
 
 // Capture a view as JPEG into memory; done(bytes) on success.
@@ -1249,6 +1408,7 @@ static void capture_page() {
     long long n = g_next;
     capture(v, [n, v, id](std::string_view b) {
         if (g_cap_page != id) return;
+        if (!right_shape(b, PH)) { g_cap_page = 0; return; }
         size_t h = std::hash<std::string_view>{}(b);
         if (h != g_last_hash || v != g_last_view) {
             if (write_pic(L"frame", n, b) && n == g_next) { g_next++; g_last_hash = h; g_last_view = v; send_screen(false, b); }
@@ -1268,9 +1428,18 @@ static void capture_strip(Strip& p, ICoreWebView2* v) {
         if (p.cap != id) return;
         size_t h = std::hash<std::string_view>{}(b);
         if (h == p.hash) p.done = gen;
-        else if (write_pic(p.kind, n, b)) { p.written = n; p.done = gen; p.hash = h; if (&p == &g_barpic) send_screen(true, b); }
+        else if (write_pic(p.kind, n, b)) { p.written = n; p.done = gen; p.hash = h; if (&p == &g_barpic && !g_full) send_screen(true, b); }
         p.cap = 0;
     }, [id, &p] { if (p.cap == id) p.cap = 0; });
+}
+
+static void send_full() { emit("phone_discord_full", g_full ? "{\"on\":true}" : "{\"on\":false}"); }
+static void fresh_pictures() {  // the shape has changed
+    g_cap_page = g_barpic.cap = g_kbpic.cap = 0;  // running captures have the old one
+    g_next = g_want;  // those written ahead have the old name, Luau would wait for this number for ever
+    g_last_hash = 0; g_barpic.done = g_kbpic.done = 0;
+    g_barpic.changed(); g_kbpic.changed();
+    send_full();
 }
 
 //////////////////////////////////////////////////////////// real input (DevTools protocol: trusted, like a real mouse/keyboard)
@@ -1354,8 +1523,9 @@ static void run(const std::string& cmd) {  // "<seq> <name> [a] [b]"
             mouse(v, L"mouseReleased", x, y, false);
             if (v == g_bar) bar_changed();
         };
-        if (c != "drag" && c != "up" && v != g_bar) { set_focus(v); g_arrows_check = GetTickCount64() + 150; g_kb_may = c == "click" ? GetTickCount64() + 1000 : 0; g_kb_manual = false; }
-        use_pad(c != "enter");  // Enter is the keyboard, all others are A on the controller
+        if (c != "drag" && c != "up" && v != g_bar) { set_focus(v); g_arrows_check = GetTickCount64() + 150; g_kb_may = c == "click" ? GetTickCount64() + KB_WAIT : 0; g_kb_manual = false; }
+        if (c == "up") { g_arrows_check = GetTickCount64() + 150; g_kb_may = GetTickCount64() + KB_WAIT; }  // the stick moved during the tap
+        use_pad(c != "enter" && cmd.back() != 'm');  // Enter is the keyboard, "... m" the mouse, all others are A on the controller
         if (c == "click") click();
         else if (c == "enter") if_editing(v, [v] { key(v, L"Enter", 13, true); if (v == g_bar) bar_changed(); }, click);
         else if (c == "down") { mouse(v, L"mouseMoved", x, y, false); mouse(v, L"mousePressed", x, y, true); }
@@ -1371,6 +1541,13 @@ static void run(const std::string& cmd) {  // "<seq> <name> [a] [b]"
     else if (c == "back") { if (g_kb_open) kb_show(false, 0); else on_ui_msg(L"back"); }
     else if (c == "reload") { if (t && !g_menu_open) t->v->Reload(); }
     else if (c == "home") set_menu(!g_menu_open);
+    else if (c == "shot") eye_shot(a > 0);
+    else if (c == "rec") eye_rec((int)a);
+    else if (c == "filter") {  // "filter <0 = none> <wide>": only inside the viewfinder's hole, and in photos and videos
+        int wide = 0; sscanf_s(cmd.c_str(), "%*lld %*s %*f %d", &wide);
+        g_look = std::clamp((int)a, 0, LOOKS - 1); g_filter.part = wide ? CAM_WIDE : CAM_TALL;
+    }
+    else if (c == "look") { if (g_aim) Mouse::scale = std::clamp((int)a, 10, 300); }  // mouse in the viewfinder, percent
     else if (c == "untype") { if (ICoreWebView2* v = g_focus) if_editing(v, [v] { key(v, L"Backspace", VK_BACK, false); }, [] {}); }  // the y of "hold Y"
     else if (c == "zoom") zoom_by((int)a);
 }
@@ -1387,14 +1564,15 @@ static bool read_ipc(const std::wstring& path, bool first) {  // false: caught w
     g_on = std::regex_search(t, std::regex(R"("active"\s*:\s*true)"));
     if (was_on && !g_on && g_dialog.t) set_menu(false);  // a call in that page must go on
     if (g_on && !was_on) { g_last_hash = 0; g_barpic.done = g_kbpic.done = 0; set_arrows(0, true); kb_show(false, 0, true); }  // reopened: Luau dropped its pictures, send fresh ones
-    if (g_on && !was_on) wake();
+    if (g_on && !was_on) { wake(); send_look(); send_full(); send_eye(); if (g_picking && !g_eye) roll_render(); }  // photos taken meanwhile
+    if (g_on != was_on) eye_update();
     bool cam = !first && std::regex_search(t, std::regex(R"("cam"\s*:\s*true)"));  // first: left over from last time
     if (cam != g_cellcam) { g_cellcam = cam; sources(); }
     if (std::regex_search(t, m, std::regex(R"("want"\s*:\s*(\d+))"))) g_want = std::stoll(m[1]);
     if (std::regex_search(t, m, std::regex(R"("bwant"\s*:\s*(\d+))"))) g_barpic.want = std::stoll(m[1]);
     if (std::regex_search(t, m, std::regex(R"("kwant"\s*:\s*(\d+))"))) g_kbpic.want = std::stoll(m[1]);
     if (std::regex_search(t, m, std::regex(R"("sid"\s*:\s*"([^"]*)\")"))) {
-        if (!first && m[1] != g_sid) { g_last_seq = -1; set_arrows(0, true); }  // script reloaded: its seq restarts at 1
+        if (!first && m[1] != g_sid) { g_last_seq = -1; set_arrows(0, true); send_look(); send_full(); send_eye(); }  // script reloaded: its seq restarts at 1
         g_sid = m[1];
     }
     static const std::regex cmd(R"("(\d+ [a-z]+[^"]*)\")");
@@ -1534,7 +1712,7 @@ static void poll_typing() {
                     double z = v == g_menu || !t ? ZOOM : t->zoom;
                     int over = v == g_bar || end < 0 ? 0 : (int)(end * z) + 30 - (PH - KB);  // px of the field under the keyboard
                     bool manual = g_kb_manual; kb_show(true, max(0, min(over, KB))); g_kb_manual = manual;
-                } else if (g_kb_open) kb_show(false, 0);
+                } else if (g_kb_open) { if (++g_kb_miss > 2) kb_show(false, 0); else g_arrows_check = now + 120; }  // some sites swap the field for another one
                 else if (now < g_kb_may) g_arrows_check = now + 200;
                 return S_OK; }));
     }
@@ -1606,7 +1784,9 @@ static void session() {  // from start to unload, or to a crash of WebView2
     SetTimer(g_win, 1, 10, nullptr);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (!msg.hwnd && msg.message == WM_CAM_FRAME) { send_picture(); continue; }
+        if (!msg.hwnd && msg.message == WM_CAM_FRAME) { send_picture(); eye_picture(); continue; }
+        if (!msg.hwnd && msg.message == WM_REC_ON) { if (g_rec.w.running()) send_rec(true); continue; }
+        if (!msg.hwnd && msg.message == WM_REC_DONE) { rec_done(); continue; }
         if (!msg.hwnd && msg.message == WM_CAM_SOUND) { send_sound(); continue; }
         if (msg.message == WM_TIMER && msg.hwnd == g_win) {
             FILETIME now = stamp(ipc);
@@ -1614,7 +1794,15 @@ static void session() {  // from start to unload, or to a crash of WebView2
             media_tick();
             tab_sound();
             DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-            if (g_on && pid == GetCurrentProcessId()) poll_typing();
+            const bool front = g_on && pid == GetCurrentProcessId();
+            g_mouse.listen(front); g_mouse.hold(front, !g_aim);
+            if (const bool show = front && g_aim && g_look; show != g_filter.w.running()) {
+                if (!show) g_filter.stop(); else if (HWND w = game_window(g_win)) g_filter.start(w, logs);
+            }
+            if (int h = front ? 0 : Mouse::hid.exchange(0)) logs(("phone_discord: kept V from the game (" + std::to_string(h) + ")").c_str());  // see mouse.h
+            if (int x = g_mouse.x.exchange(0), y = g_mouse.y.exchange(0), w = g_mouse.wheel.exchange(0); front && (x || y || w))
+                emit("phone_discord_mouse", ("{\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) + ",\"wheel\":" + std::to_string(w) + "}").c_str());
+            if (front) poll_typing();
             else { g_rep.stop(); g_keys_known = false; }  // phone closed or another window in front
             if (g_on) {
                 capture_strip(g_barpic, g_bar);
@@ -1626,7 +1814,7 @@ static void session() {  // from start to unload, or to a crash of WebView2
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    g_camera.stop(); g_sound.stop();
+    g_filter.stop(); g_mouse.listen(false); g_mouse.hold(false, false); g_eye = false; eye_update(); g_camera.stop(); g_sound.stop();
     for (Tab* t : g_tabs) { page_gone(t, nullptr, false); release(t->c, t->v); delete t; }
     g_tabs.clear();
     g_active = 0; g_menu_open = g_sub = g_picking = false; g_focus = g_last_view = g_pick.v = nullptr;
@@ -1646,18 +1834,39 @@ static DWORD WINAPI ui_thread(void*) {
     return 0;
 }
 
+// The press on a phone tile (see phone_tile.h), on the game's script thread
+typedef uint64_t (*read_fn)(void* queue, uint32_t channel, uint32_t* out);
+static read_fn g_read; static PhoneTile g_tile;
+static uint64_t on_read(void* queue, uint32_t channel, uint32_t* out) {
+    uint64_t r = g_read(queue, channel, out);
+    if (channel == 0xC44A10D7 && (r & 1) && out)
+        if (uint32_t id = g_tile.event(out, GetTickCount64())) emit("phone_tile", ("{\"id\":" + std::to_string(id) + "}").c_str());
+    return r;
+}
+static void hook_tile(const vise_host_api_v1* host) {
+    struct Hook { uint32_t size, flags; uint64_t rva; void* detour; void** original; const uint8_t* expected; uint32_t expected_len, reserved; };
+    typedef vise_status (*reg_fn)(void*, const Hook*, uint64_t*);
+    const size_t REGISTER = 0xD8;  // ABI 1.6
+    static const uint8_t CODE[] = {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xec,0x28,0x48,0x8d,0x71,0x08,0x49,0x89,0xce};
+    reg_fn reg = host->size >= REGISTER + sizeof(void*) ? *(reg_fn*)((char*)host + REGISTER) : nullptr;
+    const Hook h{sizeof h, 0, 0x4035E90, (void*)on_read, (void**)&g_read, CODE, sizeof CODE, 0}; uint64_t id = 0;
+    vise_status st = reg ? reg(host->ctx, &h, &id) : -1;
+    logs(("phone_discord: phone tile presses: " + (st ? "not read here (" + std::to_string(st) + "), fine if another mod does" : std::string("read from the game"))).c_str());
+}
+
 extern "C" __declspec(dllexport) vise_status vise_plugin_init(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     if (!host || !info) return 1;
     if (host->abi_major != 1) return 2;
     if (g_host) return 4;
     info->size = sizeof *info; info->abi_major = 1; info->abi_minor = 1;
-    info->name = {"phone_discord", 13}; info->version = {"0.9.0", 5}; info->author = {"codechrisb", 10};
+    info->name = {"phone_discord", 13}; info->version = {"0.9.1", 5}; info->author = {"codechrisb", 10};
     g_host = host;
     wchar_t p[MAX_PATH];
     HMODULE core = GetModuleHandleW(L"vise_core.dll");
     GetModuleFileNameW(core ? core : nullptr, p, MAX_PATH);
     g_root = p; g_root.resize(g_root.find_last_of(L'\\') + 1);
     g_data = g_root + L"phone_discord_data\\";
+    hook_tile(host);
     g_thread = CreateThread(nullptr, 0, ui_thread, nullptr, 0, &g_tid);
     logs(g_thread ? "phone_discord: starting" : "phone_discord: thread failed");
     return g_thread ? 0 : 8;

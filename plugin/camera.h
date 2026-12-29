@@ -26,6 +26,10 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <dcomp.h>
+#include "look.h"
+#pragma comment(lib, "dcomp.lib")
+#pragma comment(lib, "gdi32.lib")
 
 static const int CAM_W = 1280, CAM_H = 720, CAM_FPS = 30;
 static const int CAM_BYTES = CAM_W * CAM_H * 4;
@@ -68,26 +72,86 @@ static HWND game_window(HWND ours) {
 
 // Part of the picture that is sent. The phone's Camera app draws its picture as a square of the full screen
 // height in the middle (measured on 16:9 pictures), blurred sides and button hints next to it.
-static RECT cam_source(RECT client, bool square) {
-    if (!square) return client;
+// CAM_TALL / CAM_WIDE = the hole in the viewfinder (camera_tall.png, camera_wide.png; tools/make_camera_frames.py), 9:16 and 16:9. The
+// wide one is smaller: that keeps it clear of an FPS display in the corner and the button hints.
+enum { CAM_ALL, CAM_SQUARE, CAM_TALL, CAM_WIDE };
+static RECT cam_source(RECT client, int part) {
+    if (part == CAM_ALL) return client;
     LONG w = client.right - client.left, h = client.bottom - client.top, s = w < h ? w : h;
+    if (part == CAM_TALL || part == CAM_WIDE) {
+        LONG vh = (LONG)(h * (part == CAM_TALL ? 0.90 : 0.70) + 0.5), vw = (LONG)(vh * (part == CAM_TALL ? 9 / 16. : 16 / 9.) + 0.5);
+        if (vw > w) vw = w;
+        LONG vx = client.left + (w - vw) / 2, vy = client.top + (h - vh) / 2;
+        return {vx, vy, vx + vw, vy + vh};
+    }
     LONG x = client.left + (w - s) / 2, y = client.top + (h - s) / 2;
     return {x, y, x + s, y + s};
 }
-// Biggest centred rectangle with the source's shape inside CAM_W x CAM_H.
-static RECT cam_fit(RECT src) {
+// Biggest centred rectangle with the source's shape inside W x H.
+static RECT cam_fit(RECT src, int W = CAM_W, int H = CAM_H) {
     double w = src.right - src.left, h = src.bottom - src.top;
-    double k = (CAM_W / w < CAM_H / h) ? CAM_W / w : CAM_H / h;
-    LONG dw = (LONG)(w * k + 0.5), dh = (LONG)(h * k + 0.5), x = (CAM_W - dw) / 2, y = (CAM_H - dh) / 2;
+    double k = (W / w < H / h) ? W / w : H / h;
+    LONG dw = (LONG)(w * k + 0.5), dh = (LONG)(h * k + 0.5), x = (W - dw) / 2, y = (H - dh) / 2;
     return {x, y, x + dw, y + dh};
 }
 
+struct WindowPicture {  // Windows Graphics Capture of one window; `ready` = there is a new picture
+    winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice dev{nullptr};
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool pool{nullptr};
+    winrt::Windows::Graphics::Capture::GraphicsCaptureSession session{nullptr};
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::FrameArrived_revoker tok;
+    winrt::Windows::Graphics::SizeInt32 size{}; winrt::handle ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)}; HWND win; bool resized = false;
+    static constexpr auto FORMAT = winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+
+    WindowPicture(ID3D11Device* d, HWND w, int ms) : win(w) {
+        using namespace winrt; using namespace winrt::Windows::Graphics::Capture; using winrt::Windows::Foundation::Metadata::ApiInformation;
+        com_ptr<IDXGIDevice> xd; check_hresult(d->QueryInterface(IID_PPV_ARGS(xd.put())));
+        com_ptr<::IInspectable> insp; check_hresult(CreateDirect3D11DeviceFromDXGIDevice(xd.get(), insp.put()));
+        dev = insp.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
+        GraphicsCaptureItem item{nullptr};
+        auto interop = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        check_hresult(interop->CreateForWindow(win, guid_of<GraphicsCaptureItem>(), put_abi(item)));
+        size = item.Size();
+        pool = Direct3D11CaptureFramePool::CreateFreeThreaded(dev, FORMAT, 2, size);
+        session = pool.CreateCaptureSession(item);
+        const wchar_t* cls = L"Windows.Graphics.Capture.GraphicsCaptureSession";
+        if (ApiInformation::IsPropertyPresent(cls, L"IsCursorCaptureEnabled")) session.IsCursorCaptureEnabled(false);
+        if (ApiInformation::IsPropertyPresent(cls, L"IsBorderRequired")) session.IsBorderRequired(false);
+        if (ApiInformation::IsPropertyPresent(cls, L"MinUpdateInterval")) session.MinUpdateInterval(std::chrono::milliseconds(ms));
+        tok = pool.FrameArrived(auto_revoke, [e = ready.get()](auto&&, auto&&) { SetEvent(e); });
+        session.StartCapture();
+    }
+    ~WindowPicture() { tok.revoke(); try { session.Close(); pool.Close(); } catch (...) {} }
+
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame newest() {  // null = none, or the size has changed (then `resized`)
+        winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame f{nullptr}; resized = false;
+        while (auto g = pool.TryGetNextFrame()) { if (f) f.Close(); f = g; }
+        if (!f) return f;
+        auto cs = f.ContentSize();
+        if (cs.Width == size.Width && cs.Height == size.Height) return f;
+        f.Close();
+        if (cs.Width >= 16 && cs.Height >= 16) { size = cs; pool.Recreate(dev, FORMAT, 2, size); resized = true; }  // else minimized
+        return nullptr;
+    }
+    static winrt::com_ptr<ID3D11Texture2D> texture(const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& f) {
+        winrt::com_ptr<ID3D11Texture2D> t;
+        winrt::check_hresult(f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>()->GetInterface(IID_PPV_ARGS(t.put())));
+        return t;
+    }
+    RECT client() const {  // where the client area is in the picture, whatever the window style
+        RECT all{0, 0, size.Width, size.Height}, fr{}, cl{}, r; POINT o{0, 0};
+        if (!GetClientRect(win, &cl) || !ClientToScreen(win, &o) || FAILED(DwmGetWindowAttribute(win, DWMWA_EXTENDED_FRAME_BOUNDS, &fr, sizeof fr))) return all;
+        OffsetRect(&cl, o.x - fr.left, o.y - fr.top);
+        return IntersectRect(&r, &all, &cl) ? r : all;
+    }
+};
+
 struct Camera {
-    Worker w; HWND win = nullptr; bool square = true; DWORD tid = 0; cam_log_fn log = nullptr;
+    Worker w; HWND win = nullptr; int part = CAM_SQUARE, W = CAM_W, H = CAM_H; DWORD tid = 0; cam_log_fn log = nullptr;
     std::mutex mx; std::vector<BYTE> pic; bool fresh = false;
 
-    void start(HWND game, bool sq, DWORD notify, cam_log_fn l) {
-        win = game; square = sq; tid = notify; log = l; fresh = false; pic.resize(CAM_BYTES);
+    void start(HWND game, int which, DWORD notify, cam_log_fn l) {
+        win = game; part = which; W = which == CAM_TALL ? CAM_H : CAM_W; H = which == CAM_TALL ? CAM_W : CAM_H; tid = notify; log = l; fresh = false; pic.resize(CAM_BYTES);
         w.start([](void* p) -> DWORD { ((Camera*)p)->run(); return 0; }, this);
     }
     void stop() { w.stop(); fresh = false; }
@@ -111,25 +175,11 @@ struct Camera {
         check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                                         nullptr, 0, D3D11_SDK_VERSION, dev.put(), nullptr, ctx.put()));
         auto vdev = dev.as<ID3D11VideoDevice>(); auto vctx = ctx.as<ID3D11VideoContext>();
-        com_ptr<::IInspectable> insp;
-        check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dev.as<IDXGIDevice>().get(), insp.put()));
-        auto rt_dev = insp.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
-
-        GraphicsCaptureItem item{nullptr};
-        auto interop = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-        check_hresult(interop->CreateForWindow(win, guid_of<GraphicsCaptureItem>(), put_abi(item)));
-        auto size = item.Size();
-        auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(rt_dev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
-        auto session = pool.CreateCaptureSession(item);
-        const wchar_t* cls = L"Windows.Graphics.Capture.GraphicsCaptureSession";
-        if (ApiInformation::IsPropertyPresent(cls, L"IsCursorCaptureEnabled")) session.IsCursorCaptureEnabled(false);
-        if (ApiInformation::IsPropertyPresent(cls, L"IsBorderRequired")) session.IsBorderRequired(false);
-        if (ApiInformation::IsPropertyPresent(cls, L"MinUpdateInterval")) session.MinUpdateInterval(std::chrono::milliseconds(1000 / CAM_FPS - 5));
-        handle ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
-        auto tok = pool.FrameArrived(auto_revoke, [&](auto&&, auto&&) { SetEvent(ready.get()); });
+        WindowPicture grab(dev.get(), win, 1000 / CAM_FPS - 5);
+        auto& size = grab.size;
 
         // Scaled on the GPU into `out`, read back one picture late from two staging textures (no waiting).
-        D3D11_TEXTURE2D_DESC td{CAM_W, CAM_H, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+        D3D11_TEXTURE2D_DESC td{(UINT)W, (UINT)H, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
         com_ptr<ID3D11Texture2D> out, stage[2];
         check_hresult(dev->CreateTexture2D(&td, nullptr, out.put()));
         td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -138,7 +188,7 @@ struct Camera {
         auto make_vp = [&] {
             en = nullptr; vp = nullptr; ov = nullptr;
             D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, {CAM_FPS, 1}, (UINT)size.Width, (UINT)size.Height,
-                                                  {CAM_FPS, 1}, CAM_W, CAM_H, D3D11_VIDEO_USAGE_OPTIMAL_SPEED};
+                                                  {CAM_FPS, 1}, (UINT)W, (UINT)H, D3D11_VIDEO_USAGE_OPTIMAL_SPEED};
             check_hresult(vdev->CreateVideoProcessorEnumerator(&cd, en.put()));
             check_hresult(vdev->CreateVideoProcessor(en.get(), 0, vp.put()));
             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC od{D3D11_VPOV_DIMENSION_TEXTURE2D};
@@ -148,36 +198,21 @@ struct Camera {
             vctx->VideoProcessorSetOutputBackgroundColor(vp.get(), FALSE, &black);
         };
         make_vp();
-        session.StartCapture();
+        const bool phone = part == CAM_TALL || part == CAM_WIDE;  // a photo or video, not a webcam: with the filter
+        com_ptr<ID3D11Texture2D> plain; FilterPass filter;
 
         LONGLONG next = 0; int n = 0;
-        HANDLE evs[2] = {w.quit, ready.get()};
+        HANDLE evs[2] = {w.quit, grab.ready.get()};
         while (WaitForMultipleObjects(2, evs, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
-            Direct3D11CaptureFrame f{nullptr};
-            while (auto g = pool.TryGetNextFrame()) { if (f) f.Close(); f = g; }  // newest one
+            auto f = grab.newest();
+            if (grab.resized) make_vp();
             if (!f) continue;
             LONGLONG t = f.SystemRelativeTime().count();  // 100 ns
-            auto cs = f.ContentSize();
-            if (cs.Width != size.Width || cs.Height != size.Height) {
-                f.Close(); size = cs;
-                if (size.Width < 16 || size.Height < 16) continue;  // minimized
-                pool.Recreate(rt_dev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size); make_vp();
-                continue;
-            }
             if (t < next) { f.Close(); continue; }
             next = (t - next > 10000000 ? t : next) + 10000000 / CAM_FPS;
-            com_ptr<ID3D11Texture2D> tex;
-            auto acc = f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-            check_hresult(acc->GetInterface(IID_PPV_ARGS(tex.put())));
-
-            // Window frame off: only the client area, whatever the window style.
-            RECT all{0, 0, size.Width, size.Height}, fr{}, cl{}, src = all; POINT o{0, 0};
-            if (GetClientRect(win, &cl) && ClientToScreen(win, &o) && SUCCEEDED(DwmGetWindowAttribute(win, DWMWA_EXTENDED_FRAME_BOUNDS, &fr, sizeof fr))) {
-                OffsetRect(&cl, o.x - fr.left, o.y - fr.top);
-                if (!IntersectRect(&src, &all, &cl)) src = all;
-            }
-            src = cam_source(src, square);
-            RECT dst = cam_fit(src);
+            auto tex = grab.texture(f);
+            RECT src = cam_source(grab.client(), part);
+            RECT dst = phone ? RECT{0, 0, W, H} : cam_fit(src, W, H);  // the hole has that shape, give or take a pixel
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id{0, D3D11_VPIV_DIMENSION_TEXTURE2D};
             com_ptr<ID3D11VideoProcessorInputView> iv;
             check_hresult(vdev->CreateVideoProcessorInputView(tex.get(), en.get(), &id, iv.put()));
@@ -185,18 +220,83 @@ struct Camera {
             vctx->VideoProcessorSetStreamDestRect(vp.get(), 0, TRUE, &dst);
             D3D11_VIDEO_PROCESSOR_STREAM st{TRUE}; st.pInputSurface = iv.get();
             check_hresult(vctx->VideoProcessorBlt(vp.get(), ov.get(), 0, 1, &st));
+            if (int look = phone ? g_look.load() : 0) {
+                if (!plain) {
+                    D3D11_TEXTURE2D_DESC pd; out->GetDesc(&pd); pd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    check_hresult(dev->CreateTexture2D(&pd, nullptr, plain.put())); filter.init(dev.get());
+                }
+                ctx->CopyResource(plain.get(), out.get()); filter.draw(dev.get(), ctx.get(), plain.get(), {0, 0, W, H}, out.get(), look);
+            }
             ctx->CopyResource(stage[n % 2].get(), out.get());
             ctx->Flush();
             f.Close();
             n++;
             D3D11_MAPPED_SUBRESOURCE m;
             if (n > 1 && ctx->Map(stage[n % 2].get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) == S_OK) {
-                { std::lock_guard lk(mx); for (int y = 0; y < CAM_H; y++) memcpy(&pic[(size_t)y * CAM_W * 4], (BYTE*)m.pData + (size_t)y * m.RowPitch, CAM_W * 4); fresh = true; }
+                { std::lock_guard lk(mx); for (int y = 0; y < H; y++) memcpy(&pic[(size_t)y * W * 4], (BYTE*)m.pData + (size_t)y * m.RowPitch, W * 4); fresh = true; }
                 ctx->Unmap(stage[n % 2].get(), 0);
                 PostThreadMessageW(tid, WM_CAM_FRAME, 0, 0);
             }
         }
-        tok.revoke(); session.Close(); pool.Close();
+    }
+};
+
+//////////////////////////////////////////////////////////// filter on the screen (see look.h)
+
+struct Look {
+    Worker w; HWND win = nullptr; std::atomic<HWND> shown{nullptr}; std::atomic<int> part{CAM_TALL}; cam_log_fn log = nullptr;
+    void start(HWND game, cam_log_fn l) { win = game; log = l; w.start([](void* p) -> DWORD { ((Look*)p)->run(); return 0; }, this); }
+    void stop() { w.stop(); }
+
+private:
+    void run() {
+        winrt::init_apartment();
+        try { loop(); }
+        catch (const winrt::hresult_error& e) { char b[100]; sprintf_s(b, "camera: filter not shown (0x%08X)", (unsigned)e.code()); log(b); }
+        if (HWND h = shown.exchange(nullptr)) DestroyWindow(h);
+        winrt::uninit_apartment();
+    }
+    void loop() {
+        using namespace winrt;
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        com_ptr<ID3D11Device> dev; com_ptr<ID3D11DeviceContext> ctx;
+        check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, dev.put(), nullptr, ctx.put()));
+        FilterPass filter; filter.init(dev.get());
+        // No WS_EX_TOPMOST style alone: the window belongs to nobody, and TOOLWINDOW + LAYERED keep game_window() from taking it for the game
+        static const wchar_t* CLS = L"phone_camera_filter"; HINSTANCE me = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&FILTERS, &me);
+        WNDCLASSW c{}; c.lpfnWndProc = DefWindowProcW; c.lpszClassName = CLS; c.hInstance = me; RegisterClassW(&c);
+        HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP, CLS, L"", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, me, nullptr);
+        if (!h) throw_last_error();
+        shown = h;
+        com_ptr<IDXGIFactory2> fac; com_ptr<IDXGIAdapter> ad; check_hresult(dev.as<IDXGIDevice>()->GetAdapter(ad.put())); check_hresult(ad->GetParent(IID_PPV_ARGS(fac.put())));
+        DXGI_SWAP_CHAIN_DESC1 sd{16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE};
+        com_ptr<IDXGISwapChain1> sc; check_hresult(fac->CreateSwapChainForComposition(dev.get(), &sd, nullptr, sc.put()));
+        com_ptr<IDCompositionDevice> dc; com_ptr<IDCompositionTarget> dt; com_ptr<IDCompositionVisual> dv;
+        check_hresult(DCompositionCreateDevice(dev.as<IDXGIDevice>().get(), IID_PPV_ARGS(dc.put()))); check_hresult(dc->CreateTargetForHwnd(h, TRUE, dt.put()));
+        check_hresult(dc->CreateVisual(dv.put())); check_hresult(dv->SetContent(sc.get())); check_hresult(dt->SetRoot(dv.get())); check_hresult(dc->Commit());
+
+        WindowPicture grab(dev.get(), win, 4);
+        RECT at{}; HANDLE evs[2] = {w.quit, grab.ready.get()};
+        for (;;) {
+            DWORD r = MsgWaitForMultipleObjects(2, evs, FALSE, INFINITE, QS_ALLINPUT);
+            if (r != WAIT_OBJECT_0 + 1 && r != WAIT_OBJECT_0 + 2) break;
+            for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) DispatchMessageW(&m);
+            if (r == WAIT_OBJECT_0 + 2) continue;
+            auto f = grab.newest();
+            if (!f) continue;
+            const RECT cl = grab.client(); RECT src = cam_source(cl, part);
+            const LONG edge = ((cl.bottom - cl.top) * 3 + 540) / 1080; InflateRect(&src, edge, edge);  // the hole in the drawn frame is that much bigger
+            IntersectRect(&src, &src, &cl);
+            RECT to = src; POINT o{0, 0}; ClientToScreen(win, &o); OffsetRect(&to, o.x - cl.left, o.y - cl.top);
+            const LONG W = to.right - to.left, H = to.bottom - to.top;
+            if (W < 16 || H < 16) { f.Close(); continue; }
+            if (W != at.right - at.left || H != at.bottom - at.top) check_hresult(sc->ResizeBuffers(0, W, H, DXGI_FORMAT_UNKNOWN, 0));
+            com_ptr<ID3D11Texture2D> back; check_hresult(sc->GetBuffer(0, IID_PPV_ARGS(back.put())));
+            filter.draw(dev.get(), ctx.get(), grab.texture(f).get(), src, back.get(), g_look);
+            check_hresult(sc->Present(0, 0)); f.Close();
+            if (!EqualRect(&to, &at)) { at = to; SetWindowPos(h, HWND_TOPMOST, to.left, to.top, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+        }
     }
 };
 

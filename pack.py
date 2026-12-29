@@ -8,7 +8,7 @@ cpp = R / "plugin/phone_discord.cpp"
 assert f"DISCORD PHONE APP {v} " in (R / "README.txt").read_text("utf8"), "README.txt has another version"
 assert f'info->version = {{"{v}"' in cpp.read_text("utf8"), "phone_discord.cpp has another version"
 assert asi.stat().st_mtime > cpp.stat().st_mtime, "phone_discord.asi is older than its source: build first"
-files = {"README.txt": R / "README.txt", "scripts/phone_discord.luau": lua, "scripts/phone_discord/icon.png": R / "scripts/phone_discord/icon.png", "scripts/phone_discord/leave.png": R / "scripts/phone_discord/leave.png",
+files = {"README.txt": R / "README.txt", "scripts/phone_discord.luau": lua, "scripts/phone_discord/icon.png": R / "scripts/phone_discord/icon.png", "scripts/phone_discord/leave.png": R / "scripts/phone_discord/leave.png", "scripts/phone_discord/camera_tall.png": R / "scripts/phone_discord/camera_tall.png", "scripts/phone_discord/camera_wide.png": R / "scripts/phone_discord/camera_wide.png", "scripts/phone_discord/camera_filters.png": R / "scripts/phone_discord/camera_filters.png", "scripts/phone_discord/camera_tall_rec.png": R / "scripts/phone_discord/camera_tall_rec.png", "scripts/phone_discord/camera_wide_rec.png": R / "scripts/phone_discord/camera_wide_rec.png",
          "plugins/phone_discord.asi": asi, "WebView2-LICENSE.txt": R / "plugin/WebView2-LICENSE.txt"}
 (R / "dist").mkdir(exist_ok=True)
 out = R / f"dist/DiscordPhoneApp-{v}.zip"

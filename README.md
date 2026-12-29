@@ -9,24 +9,38 @@
 - Join calls and **share your gameplay with sound**
 - Use the gameplay or the phone's Camera app as your webcam
 - **Leave & keep Discord:** put the phone away and stay in the call
+- **Take photos and videos in the app** and send them: zoom, filters, upright or sideways, walk and run while filming
 - Upload photos from the phone's camera roll
+- Use it with the mouse
 - Works next to [Real Web Browser](https://github.com/CodeChrisB/BrowserMod), with its own login
 
 ## Controls
 
 | Action | Keyboard | Controller |
 |---|---|---|
-| Move the cursor | Arrow keys | Left stick / D-pad |
-| Click | Enter | A |
-| Select text | - | Hold A and move |
-| Scroll | Page Up / Page Down | Right stick |
+| Move the cursor | Mouse / arrow keys | Left stick / D-pad |
+| Click | Left click / Enter | A |
+| Select text | Hold left click and move | Hold A and move |
+| Scroll | Mouse wheel / Page Up, Page Down | Right stick |
 | Zoom | Ctrl and + / - | RB / LB |
-| Back | Backspace | Tap B |
+| Back | Right click / Backspace | Tap B |
 | Menu | Home | Tap Y |
 | On-screen keyboard | - | X |
 | Reload | F5 | In the menu |
 | Close | End | Hold B |
 | **Leave, stay in the call** | Hold Y | Hold Y |
+
+Camera (file upload > "Take photo"):
+
+| Action | Keyboard / mouse | Controller |
+|---|---|---|
+| Photo | Left click | A |
+| Start / stop a video | V | Y |
+| Turn the phone | R | X |
+| Zoom | Mouse wheel | LT / RT |
+| Filter | Left / right arrow | D-pad left / right |
+| Run (while filming) | Shift | X |
+| Back | Right click | B |
 
 ## You need
 
@@ -41,7 +55,7 @@ Close the game, then copy the `scripts` and `plugins` folders from the ZIP into 
 
 ## Good to know
 
-- First version: calls and screen sharing are little tested in this app. Please report problems as a GitHub issue.
+- Calls and screen sharing are little tested in this app. Please report problems as a GitHub issue.
 - Files behind download links do not open or save yet.
 - Never share your "phone_discord_data" folder. It holds your login.
 - Discord is real. Watch what is on screen when you record or stream.

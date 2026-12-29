@@ -65,6 +65,20 @@ extern "C" __declspec(dllexport) DWORD WINAPI XInputGetState(DWORD i, BYTE* s) {
 }
 static HMODULE WINAPI fake_module(LPCWSTR n) { return GetModuleHandleW(n && !lstrcmpiW(n, L"xinput1_4.dll") ? nullptr : n); }
 static SHORT WINAPI fake_key(int vk) { return g_keys[vk & 255] ? (SHORT)0x8000 : 0; }
+// Fake mouse: file "mouse" = "<x> <y> <wheel>": moved once by that much, then the file is gone. The real mouse is never listened to.
+static HOOKPROC g_hook;
+static HHOOK WINAPI fake_hook(int, HOOKPROC f, HINSTANCE, DWORD) { printf("HOOK on\n"); fflush(stdout); g_hook = f; return (HHOOK)1; }
+static BOOL WINAPI fake_unhook(HHOOK) { printf("HOOK off\n"); fflush(stdout); g_hook = nullptr; return TRUE; }
+static LRESULT WINAPI fake_next(HHOOK, int, WPARAM, LPARAM) { return 0; }
+static BOOL WINAPI fake_cursor(POINT* p) { *p = {500, 500}; return TRUE; }
+static void play_mouse() {
+    FILE* f = g_hook ? fopen("mouse", "r") : nullptr; int x = 0, y = 0, w = 0;
+    if (!f) return;
+    int n = fscanf(f, "%d %d %d", &x, &y, &w); fclose(f); if (n != 3) return;
+    remove("mouse");
+    MSLLHOOKSTRUCT m{{500 + x, 500 + y}}; g_hook(HC_ACTION, WM_MOUSEMOVE, (LPARAM)&m);
+    m.mouseData = (DWORD)(w << 16); if (w) g_hook(HC_ACTION, WM_MOUSEWHEEL, (LPARAM)&m);
+}
 static void patch(HMODULE m, const char* name, void* fn) {  // the import table of the plugin only
     auto b = (BYTE*)m; auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
     for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(b + nt->OptionalHeader.DataDirectory[1].VirtualAddress); d->Name; d++)
@@ -80,12 +94,13 @@ int main(int argc, char** argv) {
     if (GetFileAttributesA("keys") != INVALID_FILE_ATTRIBUTES) {
         g_front = CreateWindowA("STATIC", "", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
         patch(m, "GetAsyncKeyState", (void*)fake_key); patch(m, "GetModuleHandleW", (void*)fake_module); patch(m, "GetForegroundWindow", (void*)fake_front);
+        patch(m, "SetWindowsHookExW", (void*)fake_hook); patch(m, "UnhookWindowsHookEx", (void*)fake_unhook); patch(m, "CallNextHookEx", (void*)fake_next); patch(m, "GetCursorPos", (void*)fake_cursor);
     }
     auto init = (int (*)(host*, void*))GetProcAddress(m, "vise_plugin_init");
     auto shut = (void (*)(host*))GetProcAddress(m, "vise_plugin_shutdown");
     host h{sizeof h, 1, 10, nullptr, logf_, {}, emit_}; char info[0x38]{};
     printf("init=%d\n", init(&h, info));
-    for (int ms = argc > 2 ? atoi(argv[2]) : 20000; ms > 0 && GetFileAttributesA("stop") == INVALID_FILE_ATTRIBUTES; ms -= 100) Sleep(100);
+    for (int ms = argc > 2 ? atoi(argv[2]) : 20000; ms > 0 && GetFileAttributesA("stop") == INVALID_FILE_ATTRIBUTES; ms -= 100) { Sleep(100); play_mouse(); }
     shut(&h);
     printf("shutdown ok\n");
     FreeLibrary(m);

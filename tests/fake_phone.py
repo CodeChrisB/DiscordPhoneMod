@@ -21,6 +21,14 @@ vise.events.on("fake_tap", function() fake_taps = 1 end)
 vise.events.on("fake_away", function(p: any) fake_away = p.on end)
 vise.events.on("fake_count", function() vise.log(`fake phone: opened {fake_opened}`); fake_opened = 0 end)
 ''')
+# the tester keeps only 64 calls: remember every blocked control. "fake_blocked" {} forgets, {c} answers with "fake_answer" {on}
+rep('local function native(name: string, sig: string, ...: any): any return', '''local fake_blocked: any = {}
+vise.events.on("fake_blocked", function(p: any)
+    if p.c then vise.events.emit("fake_answer", { on = fake_blocked[p.c] == true }) else fake_blocked = {} end
+end)
+local function native(name: string, sig: string, ...: any): any
+    if name == "PAD::DISABLE_CONTROL_ACTION" then fake_blocked[select(2, ...)] = true end
+    return''')
 # there is no picture of a phone in the hand here: do not close because of that
 rep('if not render() then close("phone no longer in hand") end', 'pcall(render)')
 open(sys.argv[2], 'w', encoding='utf8').write(s)

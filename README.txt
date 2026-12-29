@@ -1,4 +1,4 @@
-DISCORD PHONE APP 0.9.0 for GTA VI (single player, VISE script + plugin)
+DISCORD PHONE APP 0.9.1 for GTA VI (single player, VISE script + plugin)
 ========================================================================
 
 Discord as an app on the in-game phone: chat, join calls and share your gameplay
@@ -21,20 +21,19 @@ INSTALL
 3. Copy "scripts" and "plugins" from this zip into it and let them merge:
       plugins\phone_discord.asi
       scripts\phone_discord.luau
-      scripts\phone_discord\icon.png
-      scripts\phone_discord\leave.png
+      scripts\phone_discord\  (the whole folder)
 4. Start the game, take out the phone, open "Discord" and log in once.
 It works next to the Real Web Browser mod. Each has its own login.
 
 
 CONTROLS
 --------
-Cursor              Left stick / D-pad / arrow keys
-Click               A / Enter
-Select text         Hold A and move
-Scroll              Right stick / Page Up, Page Down
+Cursor              Left stick / D-pad / arrow keys / mouse
+Click               A / Enter / left mouse button
+Select text         Hold A (or the left mouse button) and move
+Scroll              Right stick / Page Up, Page Down / mouse wheel
 Zoom                LB, RB / Ctrl and + -
-Back                B / Backspace (outside text fields)
+Back                B / Backspace (outside text fields) / right mouse button
 Menu                Y (tap) / Home (camera and sound, permissions, controls)
 Screen keyboard     X (opens by itself in text fields)
 Reload              F5
@@ -51,6 +50,16 @@ Discord gets that picture instead.
 Share Your Screen: sends the gameplay with the game's sound, or the phone's
 screen (see the menu). Never your PC's desktop.
 Uploads open the phone's camera roll (VODKA runner; others may show an empty roll).
+"Take photo" there opens the phone's camera on the whole screen. Walk and look
+around as usual (mouse or right stick), also up and down.
+  Photo  A / left click      Video  Y / V (again = stop)
+  Turn the phone  X / R      Back   B / right click
+  Zoom   LT RT / wheel       Filter d-pad or arrow keys left, right
+While filming: X / Shift = run, Y / V or B / right click = stop.
+Upright phone = upright picture (9:16), sideways = wide (16:9). Then choose "Use"
+or "Retake". Videos: 30 pictures a second with the game's sound, up to 60 seconds,
+about 0.4 MB per second (more when much moves). Websites have limits (Discord without Nitro: 10 MB), so the
+menu has "Small files" (0.2 MB per second) on the camera and sound page.
 
 
 GOOD TO KNOW
