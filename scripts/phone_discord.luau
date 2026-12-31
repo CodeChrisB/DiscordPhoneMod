@@ -40,6 +40,7 @@ end
 for _, name in {
     -- LB / RB zoom here: no handbrake, weapon wheel or cover meanwhile
     "JUMP", "RELOAD", -- X = on-screen keyboard
+    "ENTER", "VEH_EXIT", -- Y: holding it to leave threw passengers out of the car; a tap in a car gets out on purpose (leave_car)
     "VEH_HANDBRAKE", "VEH_HANDBRAKE_ALT", "SELECT_WEAPON", "QUICK_SELECT_WEAPON", "OPEN_WHEEL_MENU", "COVER",
     -- mouse buttons and wheel
     "ATTACK", "ATTACK2", "AIM", "MELEE_ATTACK_LIGHT", "MELEE_ATTACK_HEAVY", "VEH_ATTACK", "VEH_ATTACK2", "VEH_AIM",

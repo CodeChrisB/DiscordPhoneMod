@@ -27,7 +27,7 @@ T.test("camera: viewfinder", function()
     vise.events.emit("fake_tap", {}); T.wait(500)
     
     world(); T.wait(100)
-    T.equal(blocked("LOOK_LR"), true); T.equal(blocked("ENTER"), false); T.equal(#T.calls("CAMERA::RENDER_SCRIPT_CAMS"), 0)
+    T.equal(blocked("LOOK_LR"), true); T.equal(blocked("CONTEXT_Y"), false); T.equal(#T.calls("CAMERA::RENDER_SCRIPT_CAMS"), 0)
 
     vise.events.emit("phone_discord_look", { on = false }); vise.events.emit("phone_discord_eye", { on = true, ratio = 16 / 9 })
     T.wait(100); world(); T.wait(100)
