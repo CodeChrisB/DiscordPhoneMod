@@ -26,6 +26,7 @@
 #include "key_repeat.h"
 #include "mouse.h"
 #include "phone_tile.h"
+#include "roll_dir.h"
 
 extern "C" {
 typedef struct { const char* ptr; size_t len; } vise_sv;
@@ -630,11 +631,10 @@ static void load_roll() {
         do if (fd.cFileName[0] != L'.') fn(fd); while (FindNextFileW(h, &fd));
         FindClose(h);
     };
-    wchar_t base[MAX_PATH] = {};
-    // ponytail: test folder or VODKA's default folder; other runners keep photos elsewhere and show an empty roll
-    if (!GetEnvironmentVariableW(L"PHONE_DISCORD_ROLL_DIR", base, MAX_PATH)) ExpandEnvironmentStringsW(L"%APPDATA%\\app.skuza.vodka\\data", base, MAX_PATH);
-    std::wstring root = std::wstring(base) + L"\\";
-    each(root + L"*", [&](const WIN32_FIND_DATAW& t) {
+    std::wstring root = roll_dir(L"PHONE_DISCORD_ROLL_DIR");
+    if (root.empty()) logs("phone_discord: no phone photos found in this runner's folders");
+    root += L"\\";
+    if (root.size() > 1) each(root + L"*", [&](const WIN32_FIND_DATAW& t) {
         if (!(t.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return;
         std::wstring from = root + t.cFileName + L"\\storage\\";
         each(from + L"GA8*", [&](const WIN32_FIND_DATAW& p) {
@@ -1706,7 +1706,7 @@ static void poll_typing() {
                 if (v != g_focus) return S_OK;
                 const int n = SUCCEEDED(hr) && r ? _wtoi(r) : 0, end = n / 8 - 1;  // end: see __vb.kb
                 const ULONGLONG now = GetTickCount64();
-                set_arrows(n & 7);
+                set_arrows((n & 7) | (end >= 0 && end < 100000 ? 8 : 0));  // 8: a text field has the focus (not a frame), Luau blocks the game's keys
                 if (end >= 0 ? g_kb_open || (g_pad && now < g_kb_may) : g_kb_manual) {
                     Tab* t = active_tab();
                     double z = v == g_menu || !t ? ZOOM : t->zoom;
@@ -1844,6 +1844,8 @@ static uint64_t on_read(void* queue, uint32_t channel, uint32_t* out) {
     return r;
 }
 static void hook_tile(const vise_host_api_v1* host) {
+    // VISE 1.2 no longer loses presses (its fix 60b3893), and LMB checks the game's code while it starts, so leave that alone there.
+    if (host->abi_minor >= 11) { logs("phone_discord: phone tile presses: left to VISE"); return; }
     struct Hook { uint32_t size, flags; uint64_t rva; void* detour; void** original; const uint8_t* expected; uint32_t expected_len, reserved; };
     typedef vise_status (*reg_fn)(void*, const Hook*, uint64_t*);
     const size_t REGISTER = 0xD8;  // ABI 1.6
@@ -1859,7 +1861,7 @@ extern "C" __declspec(dllexport) vise_status vise_plugin_init(const vise_host_ap
     if (host->abi_major != 1) return 2;
     if (g_host) return 4;
     info->size = sizeof *info; info->abi_major = 1; info->abi_minor = 1;
-    info->name = {"phone_discord", 13}; info->version = {"0.9.1", 5}; info->author = {"codechrisb", 10};
+    info->name = {"phone_discord", 13}; info->version = {"0.9.2", 5}; info->author = {"codechrisb", 10};
     g_host = host;
     wchar_t p[MAX_PATH];
     HMODULE core = GetModuleHandleW(L"vise_core.dll");

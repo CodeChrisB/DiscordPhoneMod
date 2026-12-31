@@ -1,5 +1,5 @@
 --!strict
--- Discord Phone App 0.9.1: Discord on the in-game phone. Needs plugins\phone_discord.asi of the same version. Made from the "browser" mod.
+-- Discord Phone App 0.9.2: Discord on the in-game phone. Needs plugins\phone_discord.asi of the same version. Made from the "browser" mod.
 -- The plugin renders the bar (690x120) and the page or menu below it (690x1086) into scripts/phone_discord/bar_<n>.jpg and
 -- frame_<n>.jpg (on-screen keyboard: kb_<n>.jpg). This script shows the newest of each on the handset screen and sends input
 -- back through vise.storage key "ipc" (scripts/.data/phone_discord.json). Screen technique after Bundle Vice's vice_phone.luau (MIT).
@@ -50,6 +50,15 @@ end
 -- While the viewfinder is on, only looking, walking, steering and the pause menu work: Y also gets into cars, X reloads and so on.
 -- The game's whole control table (858 hashes at RVA 0x6191240) without entries 0, 2-35 (look), 65-70 (move), 154-159, 165, 166 (drive), 394, 395 (pause).
 local SPRINT = vise.joaat("INPUT_SPRINT")
+-- While a text field has the focus (plugin event "phone_discord_keys", bit 8) or the on-screen keyboard is open, the keys type
+-- and the stick picks keys: then the whole control table is blocked (ACTIONS below plus these), else W walks, P pauses and so on.
+-- Esc / Start (FRONTEND_PAUSE) still pause.
+local TYPING = {}
+for _, name in { "MOVE_LR", "MOVE_UD", "MOVE_UP_ONLY", "MOVE_DOWN_ONLY", "MOVE_LEFT_ONLY", "MOVE_RIGHT_ONLY",
+    "VEH_MOVE_LR", "VEH_MOVE_UD", "VEH_MOVE_UP_ONLY", "VEH_MOVE_DOWN_ONLY", "VEH_MOVE_LEFT_ONLY", "VEH_MOVE_RIGHT_ONLY",
+    "VEH_ACCELERATE", "VEH_BRAKE", "FRONTEND_PAUSE_ALTERNATE" } do
+    table.insert(TYPING, vise.joaat("INPUT_" .. name))
+end
 local ACTIONS = {}
 for h in string.gmatch([[
     7F8D09B8D0842EDFF78D73371257E930CDC4E4E9972F8D1E970EED9EF72F6DE84CB3BBDF9FB6CB2DE8342FF25E2D66CD1F65AE1C8FFC75D6D9D0E1C0CEFD922007CE1E61F84FA74F9469BE6836423803
@@ -164,7 +173,7 @@ local scroll_acc = 0
 local MOUSE, NOTCH = 1.6, 160 -- picture px per mouse px (about as fast as on the desktop), scroll px per notch of the wheel
 local mouse = { x = 0, y = 0, wheel = 0, at = -1 }
 local aim: any = nil
-local text_arrows = 0 -- arrow keys the text field uses: 1 = left and right, 2 = up, 4 = down
+local text_arrows = 0 -- arrow keys the text field uses: 1 = left and right, 2 = up, 4 = down; 8 = a text field has the focus
 local arrow_moves: { [string]: boolean } = {} -- held arrow keys: does it move the phone cursor? Decided when pressed
 
 -- IPC state written to storage
@@ -702,6 +711,15 @@ local function eye_tick(dt: number, fresh: boolean): boolean
     return true
 end
 
+-- In a car a tap on Y gets out, as without the phone (the phone keeps the game's own Y from doing it). Not yet confirmed in game.
+local function leave_car(): boolean
+    local ped = native("PLAYER::PLAYER_PED_ID", "->h")
+    if native("PED::IS_PED_IN_ANY_VEHICLE", "h,b->b", ped, false) ~= true then return false end
+    native("TASK::TASK_LEAVE_ANY_VEHICLE", "h,i32,i32->", ped, 0, 0)
+    log("tap on Y: getting out of the car")
+    return true
+end
+
 local function read_input(dt: number)
     local mouse_x, mouse_y, wheel = mouse.x * MOUSE, mouse.y * MOUSE, mouse.wheel / 120
     mouse.x, mouse.y, mouse.wheel = 0, 0, 0
@@ -793,7 +811,7 @@ local function read_input(dt: number)
             return close("hold Y")
         end
     else
-        if y_pad and y_held > 0 and y_held < 0.5 then send("home") end
+        if y_pad and y_held > 0 and y_held < 0.5 and not leave_car() then send("home") end
         y_held, y_pad = 0, false
     end
     -- B: tap = back, hold = close
@@ -837,6 +855,11 @@ local function tick(dt: number)
     if open or t < block_until then
         for _, c in BLOCK do if not wants[c] then native("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, c, false) end end
         if no_look then for _, c in LOOK do native("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, c, false) end end
+    end
+    if open and not eye.on and (bit32.band(text_arrows, 8) ~= 0 or board.open) then
+        for _, list in { ACTIONS, TYPING } do
+            for _, c in list do native("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, c, false) end
+        end
     end
     if open and (eye.on or t - eye.at < 0.5) then -- a little longer: the button that ended it is still down
         local clock = vise.time.clock()

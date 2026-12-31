@@ -45,7 +45,7 @@ Camera (file upload > "Take photo"):
 ## You need
 
 - Game build 1.0.2.1
-- VISE
+- VISE 1.1.0 or newer. 1.2.2 or newer is recommended, and needed with Darner and Larp More Better (LMB)
 - Microsoft Edge WebView2 Runtime (already on Windows 11)
 - A Discord account
 
@@ -59,5 +59,5 @@ Close the game, then copy the `scripts` and `plugins` folders from the ZIP into 
 - Files behind download links do not open or save yet.
 - Never share your "phone_discord_data" folder. It holds your login.
 - Discord is real. Watch what is on screen when you record or stream.
-- Photo uploads were made for the VODKA runner. Other runners may show an empty camera roll.
+- Photo uploads: The photos are looked for in the data folder of your runner (VODKA, also portable, LMB, Darner and others; made and tested with VODKA).
 - Single player only. Unofficial fan project, not connected to Rockstar or Discord. The Discord name and logo are trademarks of Discord Inc.
